@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pgrestack"
+version = "0.1.0"
+description = "Change a PostgreSQL column that views depend on, without dropping and recreating those views by hand."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [{ name = "AndrewDisco" }]
+keywords = ["postgresql", "postgres", "migrations", "views", "materialized-views", "ddl", "schema"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Topic :: Database",
+]
+dependencies = ["psycopg>=3.1"]
+
+[project.optional-dependencies]
+binary = ["psycopg[binary]>=3.1"]
+dev = ["psycopg[binary]>=3.1", "pytest>=8", "ruff"]
+
+[project.urls]
+Homepage = "https://github.com/AndrewDisco/pgrestack"
+Issues = "https://github.com/AndrewDisco/pgrestack/issues"
+
+[project.scripts]
+pgrestack = "pgrestack.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
