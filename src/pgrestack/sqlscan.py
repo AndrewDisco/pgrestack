@@ -69,6 +69,8 @@ class ScanResult:
     created_indexes: set[str] = field(default_factory=set)
     created_triggers: set[str] = field(default_factory=set)
     commented: set[tuple[str, ...]] = field(default_factory=set)
+    dropped_functions: set[tuple[str, ...]] = field(default_factory=set)
+    dropped_policies: set[tuple[str, tuple[str, ...]]] = field(default_factory=set)  # name, table
     has_grants: bool = False
     sets_search_path: bool = False
 
@@ -248,6 +250,18 @@ def _scan_alter_table(cur: _Cursor, result: ScanResult) -> None:
 
 
 def _scan_drop(cur: _Cursor, result: ScanResult) -> None:
+    if cur.accept("policy"):
+        cur.accept("if", "exists")
+        policy = cur.ident()
+        if policy and cur.accept("on") and (table := cur.name()):
+            result.dropped_policies.add((policy, table))
+        return
+    if cur.accept("function") or cur.accept("procedure") or cur.accept("routine"):
+        cur.accept("if", "exists")
+        for item in _split_commas(cur.tokens[cur.pos :]):
+            if name := _Cursor(item).name():
+                result.dropped_functions.add(name)
+        return
     if not (
         cur.accept("table")
         or cur.accept("view")

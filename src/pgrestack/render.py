@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from . import __version__
-from .plan import CHANGE, DROP, RESTORE, Graph, Plan
+from .catalog import Function, Policy, Ref, View
+from .plan import CHANGE, DROP, RESTORE, Graph, Plan, Snapshot
 
 _HEADINGS = {
-    DROP: "1. Drop the views that are in the way",
+    DROP: "1. Drop what is in the way",
     CHANGE: "2. Your change",
     RESTORE: "3. Put everything back",
 }
@@ -54,17 +55,23 @@ def _literal(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def tree(graph: Graph, names: dict[int, tuple[str, str]]) -> str:
-    """names maps a view oid to (name, kind)."""
-    lines: list[str] = []
-    seen: set[int] = set()
+def _label(item: View | Function | Policy) -> str:
+    if isinstance(item, Policy):
+        return f"{item.name} (policy)"
+    if isinstance(item, Function):
+        return f"{item.name} ({item.sql_kind.lower()})"
+    return item.name + (" (materialized)" if item.materialized else "")
 
-    def walk(oid: int, prefix: str) -> None:
-        children = sorted(graph.users.get(oid, ()), key=lambda o: names[o][0])
+
+def tree(graph: Graph, snapshot: Snapshot) -> str:
+    lines: list[str] = []
+    seen: set[Ref] = set()
+
+    def walk(ref: Ref, prefix: str) -> None:
+        children = sorted(graph.users.get(ref, ()), key=lambda r: snapshot[r].name)
         for i, child in enumerate(children):
             last = i == len(children) - 1
-            name, kind = names[child]
-            label = name + (" (materialized)" if kind == "m" else "")
+            label = _label(snapshot[child])
             repeated = child in seen and graph.users.get(child)
             lines.append(
                 prefix + ("└── " if last else "├── ") + label + (" ..." if repeated else "")
@@ -75,11 +82,11 @@ def tree(graph: Graph, names: dict[int, tuple[str, str]]) -> str:
 
     # Partitions and children share a label, so their users are shown under one heading.
     label = None
-    for root_label, oid in graph.roots:
+    for root_label, ref in graph.roots:
         if root_label != label:
             label = root_label
             lines.append(root_label)
-        walk(oid, "")
-    if not graph.views:
+        walk(ref, "")
+    if not graph.members:
         lines.append("(no views depend on this)")
     return "\n".join(lines) + "\n"

@@ -108,3 +108,13 @@ def test_parse_name():
     for bad in ("", "a b", "a.b.c.d", "a."):
         with pytest.raises(PgrestackError):
             parse_name(bad)
+
+
+def test_dropped_functions_and_policies():
+    result = scan("""
+        DROP FUNCTION IF EXISTS f(int, text), app."G" CASCADE;
+        DROP PROCEDURE p;
+        DROP POLICY IF EXISTS "My pol" ON app.t;
+    """)
+    assert result.dropped_functions == {("f",), ("app", "G"), ("p",)}
+    assert result.dropped_policies == {("My pol", ("app", "t"))}

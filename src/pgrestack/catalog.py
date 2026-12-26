@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import NamedTuple
@@ -10,6 +10,17 @@ from typing import NamedTuple
 import psycopg
 
 VIEW_KINDS = ("v", "m")
+
+RELATION = "relation"
+FUNCTION = "function"
+POLICY = "policy"
+
+
+class Ref(NamedTuple):
+    """Identifies an object. Oids alone are only unique within one system catalog."""
+
+    kind: str  # RELATION, FUNCTION or POLICY
+    oid: int
 
 
 class Relation(NamedTuple):
@@ -90,6 +101,40 @@ class View:
         return "MATERIALIZED VIEW" if self.materialized else "VIEW"
 
 
+@dataclass
+class Function:
+    """A function or procedure."""
+
+    oid: int
+    name: str  # with argument list, safe to put in SQL
+    schema: str  # unquoted
+    bare_name: str  # unquoted
+    sql_kind: str  # FUNCTION or PROCEDURE
+    definition: str
+    body: str | None  # only for BEGIN ATOMIC and RETURN bodies, which PostgreSQL stores parsed
+    owner: str
+    comment: str | None
+    extensions: list[str]  # from ALTER FUNCTION ... DEPENDS ON EXTENSION
+    default_grantees: list[str]
+    has_default_acl: bool  # default privileges replace the built-in grant to PUBLIC
+    check_bodies: str  # the check_function_bodies setting to go back to
+    grants: list[Grant] = field(default_factory=list)
+
+
+@dataclass
+class Policy:
+    oid: int
+    name: str  # name ON table, quoted, as used in DROP POLICY
+    table_oid: int
+    bare_name: str  # unquoted
+    permissive: bool
+    command: str
+    roles: list[str]
+    using: str | None
+    check: str | None
+    comment: str | None
+
+
 def _quote(part: str) -> str:
     return '"' + part.replace('"', '""') + '"'
 
@@ -125,80 +170,117 @@ def find_columns(conn: psycopg.Connection, oid: int, column: str) -> list[tuple[
     ).fetchall()
 
 
-def views_using(
-    conn: psycopg.Connection, oids: list[int], attnum: int | None = None
-) -> list[tuple[int, int, bool]]:
-    """(used oid, view oid, via_query) for views that directly use the given relations.
+# Everything that depends on the given relations (or one column of them) and functions.
+# owner_rel is the relation a dependent lives on, if it lives on one.
+_DEPENDENTS = """
+    WITH ref AS (
+        SELECT 'relation' AS kind, 'pg_class'::regclass AS classid, r.oid AS objid, r.oid AS origin
+        FROM unnest(%(relations)s::oid[]) AS r(oid)
+        UNION ALL
+        SELECT 'relation', 'pg_type'::regclass, x.type_oid, t.typrelid
+        FROM pg_type t CROSS JOIN LATERAL (VALUES (t.oid), (t.typarray)) AS x(type_oid)
+        WHERE t.typrelid = ANY(%(relations)s::oid[]) AND x.type_oid <> 0 AND %(att)s::int IS NULL
+        UNION ALL
+        SELECT 'function', 'pg_proc'::regclass, f.oid, f.oid
+        FROM unnest(%(functions)s::oid[]) AS f(oid)
+    ),
+    dependent AS (
+        SELECT d.*, ref.kind, ref.origin, rw.rulename, rwc.relkind AS rule_relkind,
+               ad.adnum, att.attgenerated,
+               coalesce(rw.ev_class, tg.tgrelid, po.polrelid, co.conrelid, ad.adrelid,
+                        st.stxrelid, ix.indrelid,
+                        CASE WHEN d.classid = 'pg_class'::regclass THEN d.objid END
+               ) AS owner_rel
+        FROM ref
+        JOIN pg_depend d ON d.refclassid = ref.classid AND d.refobjid = ref.objid
+        LEFT JOIN pg_rewrite rw ON d.classid = 'pg_rewrite'::regclass AND rw.oid = d.objid
+        LEFT JOIN pg_class rwc ON rwc.oid = rw.ev_class
+        LEFT JOIN pg_trigger tg ON d.classid = 'pg_trigger'::regclass AND tg.oid = d.objid
+        LEFT JOIN pg_policy po ON d.classid = 'pg_policy'::regclass AND po.oid = d.objid
+        LEFT JOIN pg_constraint co ON d.classid = 'pg_constraint'::regclass AND co.oid = d.objid
+        LEFT JOIN pg_attrdef ad ON d.classid = 'pg_attrdef'::regclass AND ad.oid = d.objid
+        LEFT JOIN pg_attribute att ON att.attrelid = ad.adrelid AND att.attnum = ad.adnum
+        LEFT JOIN pg_statistic_ext st
+               ON d.classid = 'pg_statistic_ext'::regclass AND st.oid = d.objid
+        LEFT JOIN pg_index ix ON d.classid = 'pg_class'::regclass AND ix.indexrelid = d.objid
+    )
+"""
 
-    via_query is False when only an extra rewrite rule on the view uses the relation, which
-    matters for dropping but not for the order views are created in.
+
+def _oids(refs: Iterable[Ref], kind: str) -> list[int]:
+    return sorted(ref.oid for ref in refs if ref.kind == kind)
+
+
+def users_of(
+    conn: psycopg.Connection, refs: Iterable[Ref], attnum: int | None = None
+) -> list[tuple[Ref, Ref, bool]]:
+    """(used, user, needed_first) for views, functions and policies that directly use refs.
+
+    needed_first is False when only an extra rewrite rule on a view uses the object, which
+    matters for dropping but not for the order things are created in.
     """
-    return conn.execute(
-        """
-        SELECT d.refobjid, r.ev_class, bool_or(r.rulename = '_RETURN')
-        FROM pg_depend d
-        JOIN pg_rewrite r ON r.oid = d.objid
-        JOIN pg_class c ON c.oid = r.ev_class
-        WHERE d.classid = 'pg_rewrite'::regclass
-          AND d.refclassid = 'pg_class'::regclass
-          AND d.refobjid = ANY(%s::oid[])
-          AND (%s::int IS NULL OR d.refobjsubid = %s::int)
-          AND r.ev_class <> d.refobjid
-          AND c.relkind IN ('v', 'm')
-        GROUP BY 1, 2
-        ORDER BY 1, 2
+    refs = list(refs)
+    rows = conn.execute(
+        _DEPENDENTS
+        + """
+        , users AS (
+            SELECT kind, origin,
+                   CASE classid WHEN 'pg_proc'::regclass THEN 'function'
+                                WHEN 'pg_policy'::regclass THEN 'policy'
+                                ELSE 'relation' END AS user_kind,
+                   CASE WHEN classid IN ('pg_proc'::regclass, 'pg_policy'::regclass) THEN objid
+                        ELSE owner_rel END AS user_oid,
+                   coalesce(rulename = '_RETURN', true) AS needed_first
+            FROM dependent
+            WHERE deptype = 'n' AND (%(att)s::int IS NULL OR refobjsubid = %(att)s::int)
+        )
+        SELECT kind, origin, user_kind, user_oid, bool_or(needed_first)
+        FROM users
+        WHERE (kind, origin) <> (user_kind, user_oid)
+          AND CASE user_kind
+              WHEN 'relation' THEN EXISTS (
+                  SELECT FROM pg_class WHERE oid = user_oid AND relkind IN ('v', 'm'))
+              WHEN 'function' THEN EXISTS (
+                  SELECT FROM pg_proc WHERE oid = user_oid AND prokind <> 'a')
+                  AND NOT EXISTS (
+                  SELECT FROM pg_depend WHERE classid = 'pg_proc'::regclass AND objid = user_oid
+                                          AND deptype = 'e')
+              ELSE true END
+        GROUP BY 1, 2, 3, 4
+        ORDER BY 1, 2, 3, 4
         """,
-        (oids, attnum, attnum),
+        {"relations": _oids(refs, RELATION), "functions": _oids(refs, FUNCTION), "att": attnum},
     ).fetchall()
+    return [(Ref(k, o), Ref(user_kind, user), first) for k, o, user_kind, user, first in rows]
 
 
 def other_dependents(
-    conn: psycopg.Connection, oids: list[int], attnum: int | None = None
+    conn: psycopg.Connection,
+    refs: Iterable[Ref],
+    managed: Iterable[Ref],
+    attnum: int | None = None,
 ) -> list[tuple[str, str]]:
-    """(object, what it depends on) for dependents that are not views.
+    """(object, what it depends on) for dependents that are not in managed.
 
     With attnum, list what stops PostgreSQL from retyping that column: policies, triggers,
-    functions, rules and generated columns. Without it, list outside objects that stop the
-    relations from being dropped, leaving out anything that belongs to the relations.
+    functions, rules and generated columns. Without it, list outside objects that stop refs
+    from being dropped, leaving out anything that belongs to refs or to managed views.
     """
+    refs, managed = list(refs), list(managed)
     return conn.execute(
-        """
-        WITH ref AS (
-            SELECT 'pg_class'::regclass AS classid, r.oid AS objid, r.oid AS rel
-            FROM unnest(%(oids)s::oid[]) AS r(oid)
-            UNION ALL
-            SELECT 'pg_type'::regclass, x.type_oid, t.typrelid
-            FROM pg_type t CROSS JOIN LATERAL (VALUES (t.oid), (t.typarray)) AS x(type_oid)
-            WHERE t.typrelid = ANY(%(oids)s::oid[]) AND x.type_oid <> 0 AND %(att)s::int IS NULL
-        ),
-        dependent AS (
-            SELECT d.*, ref.rel, rwc.relkind AS rule_relkind,
-                   ad.adnum, att.attgenerated,
-                   coalesce(rw.ev_class, tg.tgrelid, po.polrelid, co.conrelid, ad.adrelid,
-                            st.stxrelid,
-                            CASE WHEN d.classid = 'pg_class'::regclass THEN d.objid END
-                   ) AS owner_rel
-            FROM ref
-            JOIN pg_depend d ON d.refclassid = ref.classid AND d.refobjid = ref.objid
-            LEFT JOIN pg_rewrite rw ON d.classid = 'pg_rewrite'::regclass AND rw.oid = d.objid
-            LEFT JOIN pg_class rwc ON rwc.oid = rw.ev_class
-            LEFT JOIN pg_trigger tg ON d.classid = 'pg_trigger'::regclass AND tg.oid = d.objid
-            LEFT JOIN pg_policy po ON d.classid = 'pg_policy'::regclass AND po.oid = d.objid
-            LEFT JOIN pg_constraint co
-                   ON d.classid = 'pg_constraint'::regclass AND co.oid = d.objid
-            LEFT JOIN pg_attrdef ad ON d.classid = 'pg_attrdef'::regclass AND ad.oid = d.objid
-            LEFT JOIN pg_attribute att ON att.attrelid = ad.adrelid AND att.attnum = ad.adnum
-            LEFT JOIN pg_statistic_ext st
-                   ON d.classid = 'pg_statistic_ext'::regclass AND st.oid = d.objid
-        )
+        _DEPENDENTS
+        + """
         SELECT DISTINCT pg_describe_object(classid, objid, 0),
-               pg_describe_object('pg_class'::regclass, rel, coalesce(%(att)s::int, 0))
+               pg_describe_object(
+                   CASE kind WHEN 'function' THEN 'pg_proc'::regclass ELSE 'pg_class'::regclass END,
+                   origin, coalesce(%(att)s::int, 0))
         FROM dependent
-        WHERE CASE WHEN %(att)s::int IS NULL THEN
+        WHERE NOT (classid = 'pg_proc'::regclass AND objid = ANY(%(managed_functions)s::oid[]))
+          AND NOT (classid = 'pg_policy'::regclass AND objid = ANY(%(managed_policies)s::oid[]))
+          AND CASE WHEN %(att)s::int IS NULL THEN
                 deptype = 'n'
-                AND (owner_rel IS NULL OR owner_rel <> ALL(%(oids)s::oid[]))
-                AND NOT (refclassid = 'pg_class'::regclass
-                         AND coalesce(rule_relkind IN ('v', 'm'), false))
+                AND (owner_rel IS NULL OR owner_rel <> ALL(%(owners)s::oid[]))
+                AND NOT coalesce(rule_relkind IN ('v', 'm'), false)
             ELSE
                 refobjsubid = %(att)s::int
                 AND deptype IN ('n', 'a')
@@ -209,7 +291,14 @@ def other_dependents(
             END
         ORDER BY 1, 2
         """,
-        {"oids": oids, "att": attnum},
+        {
+            "relations": _oids(refs, RELATION),
+            "functions": _oids(refs, FUNCTION),
+            "att": attnum,
+            "owners": _oids([*refs, *managed], RELATION),
+            "managed_functions": _oids(managed, FUNCTION),
+            "managed_policies": _oids(managed, POLICY),
+        },
     ).fetchall()
 
 
@@ -335,6 +424,102 @@ def load_views(conn: psycopg.Connection, oids: list[int]) -> dict[int, View]:
         for oid, *values in conn.execute(query, (oids,)):
             getattr(views[oid], attribute).append(SubObject(*values))
     return views
+
+
+def load_functions(conn: psycopg.Connection, oids: list[int]) -> dict[int, Function]:
+    """Snapshot functions and procedures. Must run with an empty search_path."""
+    functions: dict[int, Function] = {}
+    for row in conn.execute(
+        """
+        SELECT p.oid, format('%%I.%%I(%%s)', n.nspname, p.proname,
+                             pg_get_function_identity_arguments(p.oid)),
+               n.nspname, p.proname,
+               CASE p.prokind WHEN 'p' THEN 'PROCEDURE' ELSE 'FUNCTION' END,
+               rtrim(pg_get_functiondef(p.oid), E'\\n'), pg_get_function_sqlbody(p.oid),
+               quote_ident(pg_get_userbyid(p.proowner)),
+               quote_literal(obj_description(p.oid, 'pg_proc')),
+               ARRAY(SELECT quote_ident(e.extname)
+                     FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+                     WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                       AND d.refclassid = 'pg_extension'::regclass AND d.deptype = 'x' ORDER BY 1),
+               ARRAY(SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                                     ELSE quote_ident(pg_get_userbyid(a.grantee)) END
+                     FROM pg_default_acl da, aclexplode(da.defaclacl) a
+                     WHERE da.defaclobjtype = 'f' AND da.defaclnamespace IN (0, p.pronamespace)
+                       AND a.grantee <> p.proowner ORDER BY 1),
+               EXISTS (SELECT FROM pg_default_acl da WHERE da.defaclobjtype = 'f'
+                       AND da.defaclnamespace IN (0, p.pronamespace)),
+               current_setting('check_function_bodies')
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE p.oid = ANY(%s::oid[])
+        """,
+        (oids,),
+    ):
+        functions[row[0]] = Function(*row)
+    for oid, *values in conn.execute(
+        """
+        SELECT p.oid, CASE WHEN a.grantee = 0 THEN 'PUBLIC'
+                      ELSE quote_ident(pg_get_userbyid(a.grantee)) END,
+               a.privilege_type, bool_or(a.is_grantable)
+        FROM pg_proc p, aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+        WHERE p.oid = ANY(%s::oid[])
+        GROUP BY 1, 2, 3
+        ORDER BY 1, 2, 3
+        """,
+        (oids,),
+    ):
+        functions[oid].grants.append(Grant(*values))
+    return functions
+
+
+def load_policies(conn: psycopg.Connection, oids: list[int]) -> dict[int, Policy]:
+    """Snapshot row level security policies. Must run with an empty search_path."""
+    rows = conn.execute(
+        """
+        SELECT p.oid, format('%%I ON %%I.%%I', p.polname, n.nspname, c.relname),
+               p.polrelid, p.polname, p.polpermissive,
+               CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE'
+                             WHEN 'd' THEN 'DELETE' ELSE 'ALL' END,
+               ARRAY(SELECT CASE WHEN r = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r)) END
+                     FROM unnest(p.polroles) AS r),
+               pg_get_expr(p.polqual, p.polrelid), pg_get_expr(p.polwithcheck, p.polrelid),
+               quote_literal(obj_description(p.oid, 'pg_policy'))
+        FROM pg_policy p
+        JOIN pg_class c ON c.oid = p.polrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE p.oid = ANY(%s::oid[])
+        """,
+        (oids,),
+    )
+    return {row[0]: Policy(*row) for row in rows}
+
+
+def find_functions(conn: psycopg.Connection, names: list[str]) -> list[int]:
+    """Oids by Function.name. Must run with an empty search_path."""
+    rows = conn.execute(
+        """
+        SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname <> 'pg_catalog'
+          AND format('%%I.%%I(%%s)', n.nspname, p.proname,
+                     pg_get_function_identity_arguments(p.oid)) = ANY(%s::text[])
+        """,
+        (names,),
+    )
+    return [row[0] for row in rows]
+
+
+def find_policies(conn: psycopg.Connection, names: list[str]) -> list[int]:
+    """Oids by Policy.name."""
+    rows = conn.execute(
+        """
+        SELECT p.oid FROM pg_policy p
+        JOIN pg_class c ON c.oid = p.polrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE format('%%I ON %%I.%%I', p.polname, n.nspname, c.relname) = ANY(%s::text[])
+        """,
+        (names,),
+    )
+    return [row[0] for row in rows]
 
 
 _SUB_OBJECTS = {

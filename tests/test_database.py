@@ -272,28 +272,12 @@ def test_on_covers_changes_we_cannot_see(db, dsn, capsys):
     assert column_type(db, "orders", "amount") == "numeric(14,4)"
 
 
-@pytest.mark.parametrize(
-    "extra, expected",
-    [
-        (
-            "CREATE FUNCTION f() RETURNS SETOF order_totals LANGUAGE sql "
-            "AS 'SELECT * FROM order_totals'",
-            "function f()",
-        ),
-        ("CREATE TABLE uses_type (x order_totals)", "uses_type"),
-        (
-            "CREATE TABLE p (id int); CREATE POLICY pol ON p "
-            "USING (EXISTS (SELECT 1 FROM order_totals))",
-            "policy pol",
-        ),
-    ],
-)
-def test_refuses_when_something_else_depends_on_a_view(db, dsn, capsys, extra, expected):
+def test_refuses_when_a_table_uses_the_row_type(db, dsn, capsys):
     db.execute(SHOP)
-    db.execute(extra)
+    db.execute("CREATE TABLE uses_type (x order_totals)")
     assert main(["plan", "-d", dsn, "-c", RETYPE]) == 1
     captured = capsys.readouterr()
-    assert expected in captured.err
+    assert "uses_type" in captured.err
     assert captured.out == ""
 
 

@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from typing import Any
 
 import psycopg
 
 from . import catalog
-from .catalog import View
+from .catalog import Function, Policy, View
 from .errors import PgrestackError
-from .plan import CHANGE, Plan
+from .plan import CHANGE, Plan, Step
 
 
 @dataclass
 class Report:
-    restored: int = 0
-    redefined: int = 0
     # (view, column, old type, new type)
     type_changes: list[tuple[str, str, str, str]] = field(default_factory=list)
 
@@ -27,20 +27,25 @@ def execute(conn: psycopg.Connection, plan: Plan) -> Report:
             try:
                 conn.execute(statement.encode())
             except psycopg.Error as exc:
-                raise PgrestackError(_explain(step.phase, step.title, statement, exc)) from exc
+                raise PgrestackError(_explain(step, statement, exc)) from exc
     return verify(conn, plan)
 
 
-def _explain(phase: str, title: str, statement: str, exc: psycopg.Error) -> str:
-    where = "your change" if phase == CHANGE else f"{phase} step for {title}"
+def _explain(step: Step, statement: str, exc: psycopg.Error) -> str:
+    where = "your change" if step.phase == CHANGE else f"{step.phase} step for {step.title}"
     lines = [f"Failed in {where}: {exc.diag.message_primary or exc}"]
     if exc.diag.message_detail:
         lines.append(f"Detail: {exc.diag.message_detail}")
     if exc.diag.message_hint:
         lines.append(f"Hint: {exc.diag.message_hint}")
-    if phase != CHANGE:
+    if step.phase != CHANGE:
         lines.append(f"Statement:\n{statement}")
-        if exc.sqlstate == "42703":  # undefined_column
+        if step.kind != catalog.RELATION:
+            lines.append(
+                "It depends on a view that is being recreated and no longer fits after your "
+                "change. Drop it in a separate step first, then create its new version afterwards."
+            )
+        elif exc.sqlstate == "42703":  # undefined_column
             lines.append(
                 "The view uses a column that is gone after your change. "
                 "Add a CREATE VIEW with its new definition to the change."
@@ -50,8 +55,8 @@ def _explain(phase: str, title: str, statement: str, exc: psycopg.Error) -> str:
 
 
 def verify(conn: psycopg.Connection, plan: Plan) -> Report:
-    """Compare the recreated views with the snapshot and refuse to go on if they differ."""
-    report = Report(restored=len(plan.restored), redefined=len(plan.redefined))
+    """Compare what was recreated with the snapshot and refuse to go on if anything differs."""
+    report = Report()
     after = _load_by_name(conn, [*plan.restored, *plan.redefined])
     problems = [
         f"{name}: missing after the change"
@@ -64,15 +69,15 @@ def verify(conn: psycopg.Connection, plan: Plan) -> Report:
             before_state, after_state = _fingerprint(old), _fingerprint(new)
             if name in skip_populated:
                 del before_state["populated state"], after_state["populated state"]
-            problems += [
-                f"{name}: {aspect} would change from {before_state[aspect]} "
-                f"to {after_state[aspect]}"
-                for aspect in before_state
-                if before_state[aspect] != after_state[aspect]
-            ]
+            problems += _differences(name, before_state, after_state)
+    with catalog.empty_search_path(conn):
+        functions = catalog.load_functions(conn, catalog.find_functions(conn, [*plan.functions]))
+        policies = catalog.load_policies(conn, catalog.find_policies(conn, [*plan.policies]))
+    problems += _compare(plan.functions, functions.values(), _function_fingerprint)
+    problems += _compare(plan.policies, policies.values(), _policy_fingerprint)
     if problems:
         raise PgrestackError(
-            "The recreated views do not match the originals:\n"
+            "The recreated objects do not match the originals:\n"
             + "\n".join(f"  - {p}" for p in problems)
             + "\nNothing was changed, the transaction was rolled back."
         )
@@ -84,6 +89,25 @@ def verify(conn: psycopg.Connection, plan: Plan) -> Report:
             if before and before != col.type:
                 report.type_changes.append((name, col.name, before, col.type))
     return report
+
+
+def _compare(before: dict[str, Any], after: Iterable[Any], fingerprint: Callable) -> list[str]:
+    found = {item.name: item for item in after}
+    problems = []
+    for name, old in before.items():
+        if name in found:
+            problems += _differences(name, fingerprint(old), fingerprint(found[name]))
+        else:
+            problems.append(f"{name}: missing after the change")
+    return problems
+
+
+def _differences(name: str, before: dict[str, object], after: dict[str, object]) -> list[str]:
+    return [
+        f"{name}: {aspect} would change from {before[aspect]} to {after[aspect]}"
+        for aspect in before
+        if before[aspect] != after[aspect]
+    ]
 
 
 def _load_by_name(conn: psycopg.Connection, names: list[str]) -> dict[str, View]:
@@ -122,4 +146,28 @@ def _fingerprint(view: View) -> dict[str, object]:
         "triggers": [(t.name, t.comment) for t in view.triggers],
         "rules": [(r.name, r.comment) for r in view.rules],
         "statistics objects": [(s.quoted, s.comment) for s in view.statistics],
+    }
+
+
+def _function_fingerprint(function: Function) -> dict[str, object]:
+    # A parsed body is printed with casts that may legitimately differ after a type change.
+    return {
+        "definition": function.definition.removesuffix(function.body or ""),
+        "kind of body": "text" if function.body is None else "parsed",
+        "owner": function.owner,
+        "privileges": sorted(function.grants),
+        "comment": function.comment,
+        "extension dependencies": function.extensions,
+    }
+
+
+def _policy_fingerprint(policy: Policy) -> dict[str, object]:
+    """The expressions may legitimately differ, like the query of a view."""
+    return {
+        "permissive": policy.permissive,
+        "command": policy.command,
+        "roles": policy.roles,
+        "has USING": policy.using is not None,
+        "has WITH CHECK": policy.check is not None,
+        "comment": policy.comment,
     }

@@ -8,7 +8,7 @@ import psycopg
 
 from . import __version__, render, runner
 from .errors import PgrestackError
-from .plan import Plan, build_plan, explore, resolve_name
+from .plan import Plan, build_plan, explore, load, resolve_name
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -52,7 +52,7 @@ def _parser() -> argparse.ArgumentParser:
     )
 
     deps = commands.add_parser(
-        "deps", parents=[connection], help="show which views depend on a table, view or column"
+        "deps", parents=[connection], help="show what depends on a table, view or column"
     )
     deps.add_argument("name", help="for example orders, public.orders or public.orders.amount")
 
@@ -104,18 +104,7 @@ def _warn(plan: Plan) -> None:
 def _deps(args: argparse.Namespace, conn: psycopg.Connection) -> None:
     conn.read_only = True
     graph = explore(conn, *resolve_name(conn, args.name))
-    names = {
-        oid: (name, kind)
-        for oid, name, kind in conn.execute(
-            """
-            SELECT c.oid, format('%%I.%%I', n.nspname, c.relname), c.relkind::text
-            FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.oid = ANY(%s::oid[])
-            """,
-            (sorted(graph.views),),
-        )
-    }
-    print(render.tree(graph, names), end="")
+    print(render.tree(graph, load(conn, graph)), end="")
 
 
 def _plan(args: argparse.Namespace, conn: psycopg.Connection) -> None:
@@ -126,7 +115,7 @@ def _plan(args: argparse.Namespace, conn: psycopg.Connection) -> None:
     if args.output:
         with open(args.output, "w", encoding="utf-8") as handle:
             handle.write(text)
-        _note(f"Wrote {args.output}, {len(plan.restored)} views to recreate")
+        _note(f"Wrote {args.output}, {plan.summary} to recreate")
     else:
         print(text, end="")
 
@@ -145,9 +134,9 @@ def _run(args: argparse.Namespace, conn: psycopg.Connection) -> None:
 
     for view, column, old, new in report.type_changes:
         print(f"{view}.{column}: {old} -> {new}")
-    summary = f"{report.restored} views recreated"
-    if report.redefined:
-        summary += f", {report.redefined} redefined by the change"
+    summary = f"{plan.summary} recreated"
+    if plan.redefined:
+        summary += f", {len(plan.redefined)} redefined by the change"
     print(("Done: " if commit else "Check passed, rolled back: ") + summary)
 
     if commit and plan.refresh:
