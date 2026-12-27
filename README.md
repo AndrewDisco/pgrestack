@@ -15,7 +15,7 @@ ERROR:  cannot alter type of a column used by a view or rule
 DETAIL:  rule _RETURN on view order_totals depends on column "amount"
 ```
 
-PostgreSQL makes you drop the view first. That view has other views on top of it, so those have to go too. Then you recreate all of them in the right order, and hopefully remember the grants, owners, comments, triggers and materialized view indexes that vanished along with them. Forget a `GRANT` and you find out in production.
+PostgreSQL makes you drop the view first. That view has other views on top of it, so those have to go too. Functions that return rows of those views and policies that read them are in the way as well. Then you recreate all of them in the right order, and hopefully remember the grants, owners, comments, triggers and materialized view indexes that vanished along with them. Forget a `GRANT` and you find out in production.
 
 The same thing happens when you drop a column, reorder the columns of a view, or swap a table for a new one.
 
@@ -54,7 +54,7 @@ $ pgrestack plan -c "ALTER TABLE orders ALTER COLUMN amount TYPE bigint"
 BEGIN;
 SET LOCAL lock_timeout = '5s';
 
--- 1. Drop the views that are in the way
+-- 1. Drop what is in the way
 DROP MATERIALIZED VIEW public.big_customers;
 DROP VIEW public.order_totals;
 
@@ -135,6 +135,16 @@ pgrestack apply change.sql --on public.orders.amount
 
 **Big materialized views.** `--no-data` creates them empty and refreshes them after the commit, so the locks are short. They cannot be queried until their refresh is done.
 
+**Functions and policies on top of the views** need nothing extra. They are dropped first and put back in dependency order, also when they are chained, such as a view that calls a function that reads another view.
+
+```
+$ pgrestack deps orders.amount
+public.orders.amount
+└── public.order_totals
+    ├── has_orders ON public.invoices (policy)
+    └── public.top_customers() (function)
+```
+
 ## What is preserved
 
 | | Views | Materialized views |
@@ -146,22 +156,34 @@ pgrestack apply change.sql --on public.orders.amount
 | Indexes, clustering, tablespace, access method | n/a | yes |
 | Extended statistics, statistics targets, populated or not | n/a | yes |
 
+| | Functions and procedures | Policies |
+|---|---|---|
+| Definition | yes, with all options and `SET` clauses | yes, with command, roles and permissive or restrictive |
+| Owner, grants, grant options | yes | n/a |
+| Comment | yes | yes |
+| `DEPENDS ON EXTENSION` | yes | n/a |
+
 `check` and `apply` take a snapshot of all this before the change and compare it afterwards. If anything is different, the transaction is rolled back and you are told what would have been lost.
 
 A few more things it takes care of:
 
-- Only views that use the changed column are touched, not every view on the table.
+- Only views that use the changed column are touched, not every view on the table. The same goes for the functions and policies on top of them.
 - Views on partitions and child tables are found when you change the parent.
-- Default privileges do not sneak extra access onto a recreated view.
+- Default privileges do not sneak extra access onto a recreated view or function.
+- Materialized views are filled last, once the policies and functions they may rely on are back.
 - It never uses `CASCADE`. If something unexpected depends on a view, the script fails instead of deleting it.
 
 ## Limits
 
-- Functions, policies and tables that depend on a view being dropped are not recreated yet. pgrestack lists them and stops before changing anything.
+- Tables, column defaults, constraints, aggregates, operators and anything else that depends on a view or function being dropped is not recreated. pgrestack lists these objects and stops before changing anything. The same goes for functions that call each other in a circle.
+- Functions and policies are only handled when they depend on a view that is being recreated. If they use the changed table directly you get a warning, and your change has to deal with them.
+- PostgreSQL does not track what is inside a function body written as a string, which includes all of PL/pgSQL. Such a function is recreated if its arguments or result use the row type of a view. Otherwise it is left alone, and nothing checks that its body still works after the change.
+- A change cannot drop or redefine a function or policy that pgrestack has to recreate. Do that in a separate step.
+- Recreating a policy locks its table until the transaction ends.
 - Security labels, per column storage settings and the original grantor of a privilege are not preserved.
-- Views that belong to an extension are refused.
-- Views are recreated from the definition PostgreSQL stores, so your original formatting and SQL comments are lost, the same as with `pg_dump`.
-- The script from `plan` is a snapshot. Generate it again if the views change before you run it, and run it against a schema that matches the one you planned on.
+- Views and functions that belong to an extension are refused.
+- Views, policies and `BEGIN ATOMIC` functions are recreated from the definition PostgreSQL stores, so your original formatting and SQL comments are lost, the same as with `pg_dump`.
+- The script from `plan` is a snapshot. Generate it again if the views, functions or policies change before you run it, and run it against a schema that matches the one you planned on.
 - Names in your change are looked up with the connection's `search_path`. Schema-qualified names are safest.
 
 ## How it compares
@@ -170,24 +192,15 @@ The usual answer is a set of PL/pgSQL functions such as [this gist](https://gist
 
 ## Roadmap
 
-- Recreate functions and policies that depend on the views
 - Generate the matching rollback script
 - Skip the drop when `CREATE OR REPLACE VIEW` would have worked
 - Alembic and Django helpers
 
-If one of these matters to you, or a view comes back wrong, please open an issue.
+If one of these matters to you, or something comes back wrong, please open an issue. Past changes are in the [changelog](CHANGELOG.md).
 
 ## Development
 
-```
-python -m venv .venv && . .venv/bin/activate
-pip install -e ".[dev]"
-docker run -d --name pgrestack-test -e POSTGRES_PASSWORD=test -p 5433:5432 postgres:17-alpine
-export PGRESTACK_TEST_DSN=postgresql://postgres:test@localhost:5433/postgres
-pytest
-```
-
-The tests create a throwaway database each, plus three roles (`pgr_owner`, `pgr_reader`, `Pgr Writer`) that stay behind. Without `PGRESTACK_TEST_DSN` only the scanner tests run.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the setup and how to run the tests, and [SECURITY.md](SECURITY.md) for reporting a security problem.
 
 ## License
 
